@@ -633,14 +633,15 @@ pub fn blocking_read(
         if options.block.is_some() && probe.disconnected() {
             return Ok((b"*-1\r\n".to_vec(), work));
         }
-        let gate = store.command_gate.lock().unwrap();
+        let gate = crate::lock_gate(store);
         let mut timer = crate::WorkTimer::start(Some(&mut work));
         if probe.killed() {
             drop(timer);
             return Ok((b"*-1\r\n".to_vec(), work));
         }
         if waiter.read_only() {
-            return Ok(crate::READONLY_ERROR.to_vec());
+            drop(timer);
+            return Ok((crate::READONLY_ERROR.to_vec(), work));
         }
         if waiter.cancelled(deadline) {
             drop(timer);

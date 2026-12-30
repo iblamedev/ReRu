@@ -103,6 +103,8 @@ struct SharedStore {
     changed: Condvar,
     waiters: waiters::Queues,
     command_gate: Mutex<()>,
+    #[cfg(test)]
+    gate_waiters: std::sync::atomic::AtomicUsize,
     snapshot_path: Option<PathBuf>,
     aof_path: Option<PathBuf>,
     aof_rewrite: aof::Rewrite,
@@ -1243,6 +1245,29 @@ fn xread_ids(
         .collect()
 }
 
+/// Acquires `store.command_gate`, counting real contention in tests so
+/// gate-wait exclusion tests can prove the worker actually blocked.
+pub(crate) fn lock_gate(store: &Store) -> std::sync::MutexGuard<'_, ()> {
+    #[cfg(test)]
+    {
+        if let Ok(guard) = store.command_gate.try_lock() {
+            return guard;
+        }
+        store
+            .gate_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        let guard = store.command_gate.lock().unwrap();
+        store
+            .gate_waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+        guard
+    }
+    #[cfg(not(test))]
+    {
+        store.command_gate.lock().unwrap()
+    }
+}
+
 /// Adds the time until drop to `total`, measuring work done under
 /// `command_gate` without counting gate waits, blocking waits, or saving.
 pub(crate) struct WorkTimer<'a> {
@@ -1627,7 +1652,7 @@ fn execute_command_timed(
                         if connection_closed(probe) {
                             break b"*-1\r\n".to_vec();
                         }
-                        let gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+                        let gate = allow_blocking.then(|| lock_gate(store));
                         let timer = WorkTimer::start(work.as_deref_mut());
                         if client_killed(probe) {
                             break b"*-1\r\n".to_vec();
@@ -1887,7 +1912,7 @@ fn execute_command_timed(
                 if blocking && connection_closed(probe) {
                     return b"*-1\r\n".to_vec();
                 }
-                let mut gate = allow_blocking.then(|| store.command_gate.lock().unwrap());
+                let mut gate = allow_blocking.then(|| lock_gate(store));
                 let mut timer = WorkTimer::start(work);
                 let mut entries = store.entries.lock().unwrap();
                 match xread_ids(&mut entries, options.keys, options.ids) {
@@ -2681,6 +2706,8 @@ fn main() -> io::Result<()> {
         changed: Condvar::new(),
         waiters: waiters::Queues::default(),
         command_gate: Mutex::new(()),
+        #[cfg(test)]
+        gate_waiters: std::sync::atomic::AtomicUsize::new(0),
         snapshot_path,
         aof_path,
         rdb: rdb::Persistence::new(rdb_path),
@@ -2769,6 +2796,7 @@ fn test_store(maxmemory: usize, lazy_free: lazy_free::LazyFree) -> Store {
         changed: Condvar::new(),
         waiters: waiters::Queues::default(),
         command_gate: Mutex::new(()),
+        gate_waiters: std::sync::atomic::AtomicUsize::new(0),
         snapshot_path: None,
         aof_path: None,
         rdb: rdb::Persistence::new(None),
@@ -2945,6 +2973,19 @@ mod work_timer_tests {
                     assert!(!response.starts_with(b"-"), "{response:?}");
                     measured
                 });
+                let wait_deadline = Instant::now() + Duration::from_secs(2);
+                while store
+                    .gate_waiters
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == 0
+                {
+                    assert!(
+                        Instant::now() < wait_deadline,
+                        "{:?} never contended on command_gate",
+                        String::from_utf8_lossy(&command[0])
+                    );
+                    std::thread::yield_now();
+                }
                 std::thread::sleep(hold);
                 drop(gate);
                 let measured = handle.join().unwrap();
