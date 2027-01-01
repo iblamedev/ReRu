@@ -2517,7 +2517,9 @@ fn handle_client(mut stream: TcpStream, store: Store) -> io::Result<()> {
         }
         if !queues {
             let elapsed = elapsed.unwrap_or_else(|| started.elapsed());
-            store.command_stats.record(&command, &response, Some(elapsed));
+            store
+                .command_stats
+                .record(&command, &response, Some(elapsed));
         } else if response.starts_with(b"-") {
             store.command_stats.reject(&command);
         }
